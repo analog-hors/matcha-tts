@@ -65,32 +65,30 @@ class MatchaTTS(nn.Module):
         mels_mask = _get_mask_from_lengths(mels_lengths, mels.shape[2])
         mels_mask = mels_mask.unsqueeze(1)
 
-        # Encode text into text_mean, text_log_stdev, and duration
+        # Encode text into text_mean and duration
         # text_mean: (batch, mel_channels, text_len)
-        # text_log_stdev: (batch, mel_channels, text_len)
         # log_duration: (batch, text_len)
         # text_latent_mask: (batch, 1, text_len)
-        text_mean, text_log_stdev, log_duration = self.encoder(text, text_mask)
+        text_mean, log_duration = self.encoder(text, text_mask)
 
         # Compute scores and attention weights.
         # scores: (batch, text_len, mels_len)
         # attn_weights: (batch, text_len, mels_len)
         with torch.no_grad():
-            scores = _compute_log_likelihood_matrix(mels, text_mean, text_log_stdev)
+            scores = self._compute_score_matrix(text_mean, mels)
             attn_weights = monotonic_alignment_search(scores, text_lengths, mels_lengths)
 
-        # Upsample text_mean and text_log_stdev to mels_mean and mels_log_stdev.
+        # Upsample text_mean to mels_mean.
         # mels_mean: (batch, mel_channels, mels_len)
         # mels_log_stdev: (batch, mel_channels, mels_len)
         mels_mean = torch.matmul(text_mean, attn_weights)
-        mels_log_stdev = torch.matmul(text_log_stdev, attn_weights)
         
         # Compute losses.
         # main_loss: ()
         # prior_loss: ()
         # duration_loss: ()
         main_loss = self._compute_main_loss(mels, mels_mean, mels_mask)
-        prior_loss = self._compute_prior_loss(mels, mels_mean, mels_log_stdev, mels_mask)
+        prior_loss = self._compute_prior_loss(mels, mels_mean, mels_mask)
         duration_loss = self._compute_duration_loss(log_duration, attn_weights, text_mask)
 
         return main_loss, prior_loss, duration_loss
@@ -117,13 +115,13 @@ class MatchaTTS(nn.Module):
         text = text.unsqueeze(0)
         text_mask = torch.ones_like(text)
 
-        # Encode text into text_mean and duration
+        # Encode text into text_mean and duration.
         # text_mean: (1, mel_channels, text_len)
         # text_log_stdev: (1, mel_channels, text_len)
         # log_duration: (1, text_len)
-        text_mean, _text_log_stdev, log_duration = self.encoder(text, text_mask)
+        text_mean, log_duration = self.encoder(text, text_mask)
 
-        # Upsample text mean to mels mean and create mask.
+        # Upsample text_mean to mels_mean and create mask.
         # duration: (1, text_len)
         # mels_mean: (1, mel_channels, mels_len)
         # mels_mask: (1, 1, mels_len)
@@ -151,7 +149,7 @@ class MatchaTTS(nn.Module):
         mels: torch.Tensor,
         mels_mean: torch.Tensor,
         mels_mask: torch.Tensor,
-    ):
+    ) -> torch.Tensor:
         """
         Input shapes:
             - mels: `(batch, mel_channels, mels_len)`
@@ -192,31 +190,22 @@ class MatchaTTS(nn.Module):
         self,
         mels: torch.Tensor,
         mels_mean: torch.Tensor,
-        mels_log_stdev: torch.Tensor,
         mels_mask: torch.Tensor,
-    ):
+    ) -> torch.Tensor:
         """
         Input shapes:
             - mels: `(batch, mel_channels, mels_len)`
             - mels_mean: `(batch, mel_channels, mels_len)`
-            - mels_log_stdev: `(batch, mel_channels, mels_len)`
-            - mels_mask: `(batch, 1, text_len)`
+            - mels_mask: `(batch, 1, mels_len)`
 
         Returned shapes:
             - output: `()`
         """
 
-        # Compute NLL without constant term.
+        # Compute NLL.
         # loss: ()
-        loss = 0.5 * torch.sum(((mels - mels_mean) ** 2) * torch.exp(-2.0 * mels_log_stdev) * mels_mask)
-        loss = loss + torch.sum(mels_log_stdev * mels_mask)
-        
-        # Scale down loss by total number of predictions in batch.
-        # loss: ()
+        loss = 0.5 * F.mse_loss(mels * mels_mask, mels_mean * mels_mask, reduction="sum")
         loss = loss / (torch.sum(mels_mask) * mels.shape[1])
-        
-        # Apply constant term after scaling.
-        # loss: ()
         loss = loss + 0.5 * math.log(2.0 * math.pi)
 
         return loss
@@ -226,7 +215,7 @@ class MatchaTTS(nn.Module):
         log_duration: torch.Tensor,
         attn_weights: torch.Tensor,
         text_mask: torch.Tensor,
-    ):
+    ) -> torch.Tensor:
         """
         Input shapes:
             - log_duration: `(batch, text_len)`
@@ -246,6 +235,35 @@ class MatchaTTS(nn.Module):
 
         return loss
 
+    def _compute_score_matrix(self, mean: torch.Tensor, sample: torch.Tensor) -> torch.Tensor:
+        """
+        Input shapes:
+            - mean: `(batch, mel_channels, text_len)`
+            - sample: `(batch, mel_channels, mels_len)`
+            - log_stdev: `(batch, mel_channels, text_len)`
+
+        Returned shapes:
+            - output: `(batch, text_len, mels_len)`
+        """
+
+        # Reshape for broadcasting.
+        # mean: (batch, mel_channels, text_len, 1)
+        # sample: (batch, mel_channels, 1, mels_len)
+        mean = mean.unsqueeze(3)
+        sample = sample.unsqueeze(2)
+
+        # Compute log-likelihood without constant term.
+        # cross: (batch, text_len, mels_len)
+        # mean_sq: (batch, text_len, 1)
+        # sample_sq: (batch, 1, mels_len)
+        # scores: (batch, text_len, mels_len)
+        cross = torch.sum(mean * sample, 1)
+        mean_sq = torch.sum(mean ** 2, 1)
+        sample_sq = torch.sum(sample ** 2, 1)
+        scores = cross - mean_sq * 0.5 - sample_sq * 0.5
+
+        return scores
+
 def _get_mask_from_lengths(lengths: torch.Tensor, seq_len: int) -> torch.Tensor:
     """
     Input shapes:
@@ -262,38 +280,3 @@ def _get_mask_from_lengths(lengths: torch.Tensor, seq_len: int) -> torch.Tensor:
     mask = (indices < lengths.unsqueeze(1)).float()
 
     return mask
-
-def _compute_log_likelihood_matrix(
-    sample: torch.Tensor,
-    mean: torch.Tensor,
-    log_stdev: torch.Tensor,
-) -> torch.Tensor:
-    """
-    Input shapes:
-        - sample: `(batch, mel_channels, mels_len)`
-        - mean: `(batch, mel_channels, text_len)`
-        - log_stdev: `(batch, mel_channels, text_len)`
-
-    Returned shapes:
-        - output: `(batch, text_len, mels_len)`
-    """
-
-    # Reshape for broadcasting.
-    # sample: (batch, mel_channels, 1, mels_len)
-    # mean: (batch, mel_channels, text_len, 1)
-    # log_stdev: (batch, mel_channels, text_len, 1)
-    sample = sample.unsqueeze(2)
-    mean = mean.unsqueeze(3)
-    log_stdev = log_stdev.unsqueeze(3)
-
-    # Compute logp.
-    # logp: (batch, mel_channels, text_len, mels_len)
-    logp = -0.5 * ((sample - mean) ** 2) * torch.exp(-2.0 * log_stdev)
-    logp = logp - log_stdev
-    logp = logp - 0.5 * math.log(2 * math.pi)
-
-    # Sum over mel_channels.
-    # logp: (batch, text_len, mels_len)
-    logp = torch.sum(logp, 1)
-
-    return logp

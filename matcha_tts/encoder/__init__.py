@@ -84,7 +84,7 @@ class Encoder(nn.Module):
         self,
         seq: torch.Tensor,
         mask: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Input shapes:
             - seq: `(batch, seq_len)`
@@ -92,7 +92,6 @@ class Encoder(nn.Module):
         
         Returned shapes:
             - mean: `(batch, out_channels, seq_len)`
-            - log_stdev: `(batch, out_channels, seq_len)`
             - log_duration: `(batch, seq_len)`
         """
 
@@ -122,8 +121,4 @@ class Encoder(nn.Module):
         mean = self.proj_mean(seq)
         log_duration = self.duration_pred(seq.detach(), mask)
 
-        # Predict a constant stdev of one.
-        # log_stdev: (batch, out_channels, seq_len)
-        log_stdev = torch.zeros_like(mean)
-
-        return mean, log_stdev, log_duration
+        return mean, log_duration
