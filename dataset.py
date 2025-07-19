@@ -13,18 +13,23 @@ ARPABET_CONSONANTS = [
     "NG", "P", "R", "S", "SH", "T", "TH", "V", "W", "Y", "Z", "ZH",
 ]
 
-TOKEN_PAD = "<pad>"
+TOKEN_BLANK = "<blk>"
 TOKEN_PUNCT = [" ", "!", "'", ",", "-", ".", "..", "?"]
 
 TOKENS = [
-    TOKEN_PAD,
+    TOKEN_BLANK,
     *TOKEN_PUNCT,
     *(v + s for v in ARPABET_VOWELS for s in ARPABET_STRESS),
     *ARPABET_CONSONANTS,
 ]
 
-def tokenize(g2p: G2p, s: str) -> torch.Tensor:
-    return torch.tensor([TOKENS.index(t) for t in g2p(s)])
+def tokenize(g2p: G2p, text: str) -> torch.Tensor:
+    indices = [TOKENS.index(TOKEN_BLANK)]
+    for token in g2p(text):
+        indices.append(TOKENS.index(token))
+        indices.append(TOKENS.index(TOKEN_BLANK))
+
+    return torch.tensor(indices)
 
 def preprocess_ljspeech_dataset(path: str, out: str, mel_transform: torch.nn.Module):
     g2p = G2p()
